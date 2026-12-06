@@ -1,0 +1,15 @@
+{
+  "name": "forest-tag",
+  "version": "1.0.0",
+  "description": "숲 술래잡기 멀티플레이어 게임",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

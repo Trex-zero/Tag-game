@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>숲 술래잡기</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:100%;height:100%;overflow:hidden;background:#12301c;font-family:-apple-system,"Malgun Gothic","Apple SD Gothic Neo",sans-serif;color:#fff;touch-action:none}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:none}
+  .screen{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 30%,#2d6a3e,#12301c)}
+  .card{background:rgba(0,0,0,.45);border:1px solid rgba(255,255,255,.15);border-radius:16px;padding:28px;width:min(92vw,380px);display:flex;flex-direction:column;gap:12px;backdrop-filter:blur(6px)}
+  h1{font-size:28px;text-align:center}
+  h2{font-size:18px;text-align:center}
+  input{padding:12px;border-radius:10px;border:none;font-size:16px;width:100%;text-align:center}
+  button{padding:12px;border-radius:10px;border:none;font-size:16px;font-weight:700;cursor:pointer;background:#4caf50;color:#fff}
+  button.sub{background:#3b82a0}
+  button:disabled{opacity:.4;cursor:default}
+  .row{display:flex;gap:8px}
+  .err{color:#ffb4a8;text-align:center;min-height:20px;font-size:14px}
+  .code{font-size:40px;letter-spacing:8px;text-align:center;font-weight:800;background:rgba(255,255,255,.1);border-radius:10px;padding:6px}
+  ul{list-style:none;display:flex;flex-direction:column;gap:6px}
+  li{background:rgba(255,255,255,.1);padding:8px 12px;border-radius:8px;display:flex;align-items:center;gap:8px}
+  .dot{width:14px;height:14px;border-radius:50%;flex:none}
+  #hud{position:fixed;top:8px;left:0;right:0;display:none;pointer-events:none;text-align:center}
+  #hud .pill{display:inline-block;background:rgba(0,0,0,.55);padding:6px 14px;border-radius:20px;margin:0 3px;font-size:15px}
+  #score{position:fixed;top:48px;left:8px;display:none;background:rgba(0,0,0,.45);padding:8px 12px;border-radius:10px;font-size:13px;line-height:1.6;pointer-events:none}
+  #toast{position:fixed;top:40%;left:0;right:0;text-align:center;font-size:28px;font-weight:800;text-shadow:0 2px 8px #000;pointer-events:none;opacity:0;transition:opacity .3s}
+  #joy{position:fixed;left:24px;bottom:24px;width:130px;height:130px;border-radius:50%;background:rgba(255,255,255,.12);border:2px solid rgba(255,255,255,.25);display:none}
+  #knob{position:absolute;left:40px;top:40px;width:50px;height:50px;border-radius:50%;background:rgba(255,255,255,.5)}
+</style>
+</head>
+<body>
+
+<!-- 시작 화면 -->
+<div class="screen" id="menu">
+  <div class="card">
+    <h1>🌲 숲 술래잡기</h1>
+    <input id="name" placeholder="닉네임" maxlength="10">
+    <button id="btnCreate">방 만들기</button>
+    <div class="row">
+      <input id="codeIn" placeholder="방 코드" maxlength="4" style="text-transform:uppercase">
+      <button id="btnJoin" class="sub" style="white-space:nowrap">입장</button>
+    </div>
+    <div class="err" id="err"></div>
+  </div>
+</div>
+
+<!-- 대기실 -->
+<div class="screen" id="lobby" style="display:none">
+  <div class="card">
+    <h2>방 코드 (친구에게 알려주세요)</h2>
+    <div class="code" id="roomCode">----</div>
+    <ul id="plist"></ul>
+    <button id="btnStart">게임 시작</button>
+    <div class="err" id="lerr"></div>
+    <button class="sub" id="btnLeave">나가기</button>
+  </div>
+</div>
+
+<!-- 결과 -->
+<div class="screen" id="result" style="display:none;background:rgba(0,0,0,.6)">
+  <div class="card">
+    <h2>🏁 결과 (술래 시간이 짧을수록 승리)</h2>
+    <ul id="rlist"></ul>
+    <button id="btnBack">대기실로</button>
+  </div>
+</div>
+
+<canvas id="cv"></canvas>
+<div id="hud"><span class="pill" id="hTime"></span><span class="pill" id="hRole"></span></div>
+<div id="score"></div>
+<div id="toast"></div>
+<div id="joy"><div id="knob"></div></div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const COLORS = ['#ff6b6b', '#4dabf7', '#ffd43b', '#b197fc', '#ff9f43'];
+  const SPEED_RUN = 230, SPEED_IT = 245;   // 술래가 살짝 더 빠름
+  const PR = 16;                            // 플레이어 반지름
+  const isTouch = 'ontouchstart' in window;
+
+  let ws, myId = null, roomCode = '', hostId = null;
+  let lobbyPlayers = [];
+  let game = null; // 진행 중 게임 상태
+
+  // ---------- 네트워크 ----------
+  function connect(cb) {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}`);
+    ws.onopen = cb;
+    ws.onmessage = e => handle(JSON.parse(e.data));
+    ws.onclose = () => { $('err').textContent = '서버와 연결이 끊겼어요.'; showOnly('menu'); game = null; };
+  }
+  const send = o => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+
+  function nm() { return $('name').value.trim(); }
+  $('btnCreate').onclick = () => { $('err').textContent = ''; connect(() => send({ t: 'create', name: nm() })); };
+  $('btnJoin').onclick = () => {
+    const code = $('codeIn').value.trim().toUpperCase();
+    if (code.length !== 4) { $('err').textContent = '4글자 코드를 입력하세요.'; return; }
+    $('err').textContent = '';
+    connect(() => send({ t: 'join', code, name: nm() }));
+  };
+  $('btnStart').onclick = () => send({ t: 'start' });
+  $('btnLeave').onclick = () => { ws.onclose = null; ws.close(); showOnly('menu'); };
+  $('btnBack').onclick = () => showOnly('lobby');
+
+  function handle(m) {
+    if (m.t === 'error') {
+      ($('lobby').style.display === 'flex' ? $('lerr') : $('err')).textContent = m.msg;
+      if (ws && lobbyPlayers.length === 0) { ws.onclose = null; ws.close(); }
+    } else if (m.t === 'joined') {
+      myId = m.id; roomCode = m.code; showOnly('lobby');
+    } else if (m.t === 'lobby') {
+      lobbyPlayers = m.players; hostId = (m.players.find(p => p.host) || {}).id;
+      renderLobby();
+    } else if (m.t === 'start') {
+      startGame(m);
+    } else if (m.t === 's') {
+      applyState(m);
+    } else if (m.t === 'tag') {
+      const to = lobbyPlayers.find(p => p.id === m.to);
+      toast(m.to === myId ? '😱 잡혔다! 이제 내가 술래!' : `${to ? to.name : ''} 님이 술래!`);
+    } else if (m.t === 'end') {
+      endGame(m.results);
+    }
+  }
+
+  // ---------- UI ----------
+  function showOnly(which) {
+    ['menu', 'lobby', 'result'].forEach(s => $(s).style.display = s === which ? 'flex' : 'none');
+    const playing = which === 'game';
+    $('cv').style.display = playing ? 'block' : 'none';
+    $('hud').style.display = $('score').style.display = playing ? 'block' : 'none';
+    $('joy').style.display = playing && isTouch ? 'block' : 'none';
+    if (which === 'lobby') { $('lerr').textContent = ''; renderLobby(); }
+  }
+  function colorOf(id) {
+    const i = lobbyPlayers.findIndex(p => p.id === id);
+    return COLORS[(i < 0 ? 0 : i) % COLORS.length];
+  }
+  function renderLobby() {
+    $('roomCode').textContent = roomCode;
+    $('plist').innerHTML = lobbyPlayers.map((p, i) =>
+      `<li><span class="dot" style="background:${COLORS[i % 5]}"></span>${esc(p.name)}${p.host ? ' 👑' : ''}${p.id === myId ? ' (나)' : ''}</li>`).join('') +
+      `<li style="opacity:.6;justify-content:center">${lobbyPlayers.length} / 5명</li>`;
+    const isHost = hostId === myId;
+    $('btnStart').style.display = isHost ? 'block' : 'none';
+    $('btnStart').disabled = lobbyPlayers.length < 2;
+    $('btnStart').textContent = lobbyPlayers.length < 2 ? '최소 2명이 필요해요' : '게임 시작';
+  }
+  function esc(s) { return s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+  let toastTimer;
+  function toast(t) {
+    const el = $('toast'); el.textContent = t; el.style.opacity = 1;
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.opacity = 0, 1600);
+  }
+
+  // ---------- 맵 (시드로 모두 동일하게 생성) ----------
+  function mulberry32(a) {
+    return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+  }
+  function buildMap(seed, size) {
+    const rnd = mulberry32(seed);
+    const trees = [], bushes = [], flowers = [];
+    const c = size / 2;
+    for (let i = 0; i < 260 && trees.length < 150; i++) {
+      const x = 60 + rnd() * (size - 120), y = 60 + rnd() * (size - 120), r = 22 + rnd() * 20;
+      if (Math.hypot(x - c, y - c) < 420) continue; // 스폰 구역은 비움
+      if (trees.some(t => Math.hypot(t.x - x, t.y - y) < t.r + r + 46)) continue; // 지나다닐 틈 확보
+      trees.push({ x, y, r, shade: rnd() });
+    }
+    for (let i = 0; i < 90; i++) bushes.push({ x: rnd() * size, y: rnd() * size, r: 14 + rnd() * 14 });
+    for (let i = 0; i < 260; i++) flowers.push({ x: rnd() * size, y: rnd() * size, c: ['#fff', '#ffe066', '#ff8fa3'][Math.floor(rnd() * 3)] });
+    return { trees, bushes, flowers, size };
+  }
+
+  // ---------- 게임 ----------
+  const cv = $('cv'), ctx = cv.getContext('2d');
+  function resize() { cv.width = innerWidth * devicePixelRatio; cv.height = innerHeight * devicePixelRatio; }
+  addEventListener('resize', resize);
+
+  function startGame(m) {
+    resize();
+    const map = buildMap(m.seed, m.map);
+    const players = {};
+    m.spawns.forEach(s => players[s.id] = { x: s.x, y: s.y, tx: s.x, ty: s.y, its: 0 });
+    game = { map, players, tagger: null, immune: 2000, left: 120000, lastT: performance.now() };
+    showOnly('game');
+    toast('게임 시작! 도망쳐요 🏃');
+  }
+
+  function applyState(m) {
+    if (!game) return;
+    game.tagger = m.tg; game.immune = m.im; game.left = m.left; game.syncAt = performance.now();
+    for (const [id, x, y, its] of m.p) {
+      const p = game.players[id];
+      if (!p) continue;
+      p.its = its;
+      if (id !== myId) { p.tx = x; p.ty = y; }
+    }
+  }
+
+  function endGame(results) {
+    game = null;
+    showOnly('result');
+    $('rlist').innerHTML = results.map((r, i) =>
+      `<li><span>${['🥇', '🥈', '🥉', '4️⃣', '5️⃣'][i]}</span><span style="flex:1">${esc(r.name)}${r.id === myId ? ' (나)' : ''}</span><span>술래 ${r.its}초</span></li>`).join('');
+  }
+
+  // 입력
+  const keys = {};
+  addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; });
+  addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+  let joy = { x: 0, y: 0 }, joyId = null;
+  const joyEl = $('joy'), knob = $('knob');
+  function joyMove(t) {
+    const r = joyEl.getBoundingClientRect();
+    let dx = t.clientX - (r.left + r.width / 2), dy = t.clientY - (r.top + r.height / 2);
+    const d = Math.hypot(dx, dy), max = 50;
+    if (d > max) { dx = dx / d * max; dy = dy / d * max; }
+    joy = { x: dx / max, y: dy / max };
+    knob.style.left = 40 + dx + 'px'; knob.style.top = 40 + dy + 'px';
+  }
+  joyEl.addEventListener('touchstart', e => { e.preventDefault(); joyId = e.changedTouches[0].identifier; joyMove(e.changedTouches[0]); }, { passive: false });
+  joyEl.addEventListener('touchmove', e => { e.preventDefault(); for (const t of e.changedTouches) if (t.identifier === joyId) joyMove(t); }, { passive: false });
+  const joyEnd = e => { for (const t of e.changedTouches) if (t.identifier === joyId) { joyId = null; joy = { x: 0, y: 0 }; knob.style.left = knob.style.top = '40px'; } };
+  joyEl.addEventListener('touchend', joyEnd); joyEl.addEventListener('touchcancel', joyEnd);
+
+  function collide(p, map) {
+    for (const t of map.trees) {
+      const tr = t.r * 0.55 + PR; // 줄기 충돌
+      const dx = p.x - t.x, dy = p.y - t.y, d = Math.hypot(dx, dy);
+      if (d < tr && d > 0.001) { p.x = t.x + dx / d * tr; p.y = t.y + dy / d * tr; }
+    }
+    p.x = Math.max(PR, Math.min(map.size - PR, p.x));
+    p.y = Math.max(PR, Math.min(map.size - PR, p.y));
+  }
+
+  // 내 위치는 즉시 반영(지연 체감 없음), 다른 사람은 부드럽게 보간
+  function update(dt) {
+    const me = game.players[myId];
+    let ix = (keys['d'] || keys['arrowright'] ? 1 : 0) - (keys['a'] || keys['arrowleft'] ? 1 : 0) + joy.x;
+    let iy = (keys['s'] || keys['arrowdown'] ? 1 : 0) - (keys['w'] || keys['arrowup'] ? 1 : 0) + joy.y;
+    const len = Math.hypot(ix, iy);
+    if (len > 1) { ix /= len; iy /= len; }
+    const sp = game.tagger === myId ? SPEED_IT : SPEED_RUN;
+    me.x += ix * sp * dt; me.y += iy * sp * dt;
+    collide(me, game.map);
+    for (const id in game.players) {
+      if (+id === myId) continue;
+      const p = game.players[id];
+      const k = 1 - Math.pow(0.0005, dt); // 프레임 독립 보간
+      p.x += (p.tx - p.x) * k; p.y += (p.ty - p.y) * k;
+    }
+  }
+  setInterval(() => { if (game) { const me = game.players[myId]; send({ t: 'pos', x: me.x, y: me.y }); } }, 33);
+
+  function draw(now) {
+    const s = devicePixelRatio, W = cv.width, H = cv.height;
+    const me = game.players[myId], map = game.map;
+    const zoom = Math.max(0.7, Math.min(1.2, Math.min(innerWidth, innerHeight) / 650)) * s;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#0d2615'; ctx.fillRect(0, 0, W, H);
+    ctx.setTransform(zoom, 0, 0, zoom, W / 2 - me.x * zoom, H / 2 - me.y * zoom);
+
+    // 땅
+    ctx.fillStyle = '#3f8a4b'; ctx.fillRect(0, 0, map.size, map.size);
+    ctx.fillStyle = 'rgba(0,0,0,.05)';
+    for (let i = 0; i < map.size; i += 200) for (let j = 0; j < map.size; j += 200) if ((i + j) / 200 % 2 === 0) ctx.fillRect(i, j, 200, 200);
+    for (const f of map.flowers) { ctx.fillStyle = f.c; ctx.beginPath(); ctx.arc(f.x, f.y, 3, 0, 7); ctx.fill(); }
+    ctx.strokeStyle = '#6b3f1d'; ctx.lineWidth = 12; ctx.strokeRect(0, 0, map.size, map.size);
+    for (const b of map.bushes) { ctx.fillStyle = '#2f7a3d'; ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 7); ctx.fill(); }
+
+    // 나무 줄기 → 플레이어 → 나뭇잎(반투명이라 뒤에 숨어도 약하게 보임)
+    for (const t of map.trees) { ctx.fillStyle = 'rgba(0,0,0,.2)'; ctx.beginPath(); ctx.ellipse(t.x + 8, t.y + 10, t.r * .9, t.r * .6, 0, 0, 7); ctx.fill(); ctx.fillStyle = '#6b4423'; ctx.beginPath(); ctx.arc(t.x, t.y, t.r * .55, 0, 7); ctx.fill(); }
+
+    const ids = Object.keys(game.players).map(Number);
+    for (const id of ids) {
+      const p = game.players[id], info = lobbyPlayers.find(l => l.id === id);
+      const isIt = id === game.tagger, col = colorOf(id);
+      if (isIt) { ctx.fillStyle = 'rgba(255,60,60,.28)'; ctx.beginPath(); ctx.arc(p.x, p.y, 34 + Math.sin(now / 150) * 3, 0, 7); ctx.fill(); }
+      const imm = isIt && game.immune > 0;
+      ctx.globalAlpha = imm && Math.floor(now / 100) % 2 ? .4 : 1;
+      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(p.x, p.y, PR, 0, 7); ctx.fill();
+      ctx.lineWidth = 3; ctx.strokeStyle = id === myId ? '#fff' : 'rgba(0,0,0,.5)'; ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#fff'; ctx.strokeStyle = 'rgba(0,0,0,.7)'; ctx.lineWidth = 3;
+      const label = (info ? info.name : '') + (isIt ? ' 🔴술래' : '');
+      ctx.strokeText(label, p.x, p.y - 26); ctx.fillText(label, p.x, p.y - 26);
+    }
+
+    for (const t of map.trees) {
+      ctx.globalAlpha = .88;
+      ctx.fillStyle = t.shade > .5 ? '#1f5f2c' : '#256d33'; ctx.beginPath(); ctx.arc(t.x, t.y, t.r * 1.5, 0, 7); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,.07)'; ctx.beginPath(); ctx.arc(t.x - t.r * .4, t.y - t.r * .4, t.r * .7, 0, 7); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // HUD
+    const sec = Math.max(0, Math.ceil(game.left / 1000));
+    $('hTime').textContent = `⏱ ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+    $('hRole').textContent = game.tagger === myId ? '🔴 당신이 술래! 잡으세요' : '🟢 도망치세요!';
+    $('score').innerHTML = '<b>술래 시간</b><br>' + ids.map(id => {
+      const info = lobbyPlayers.find(l => l.id === id);
+      return `<span style="color:${colorOf(id)}">●</span> ${esc(info ? info.name : '')}: ${game.players[id].its}초`;
+    }).join('<br>');
+  }
+
+  function loop(now) {
+    if (game) {
+      const dt = Math.min(0.05, (now - game.lastT) / 1000); game.lastT = now;
+      if (game.syncAt) { game.immune = Math.max(0, game.immune - 0); }
+      update(dt); draw(now);
+    }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  // 링크로 접속 시 코드 자동 입력 (?room=ABCD)
+  const q = new URLSearchParams(location.search).get('room');
+  if (q) $('codeIn').value = q.toUpperCase().slice(0, 4);
+})();
+</script>
+</body>
+</html>
